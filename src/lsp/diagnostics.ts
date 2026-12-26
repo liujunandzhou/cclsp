@@ -30,6 +30,15 @@ export class DiagnosticsCache {
   }
 
   /**
+   * Invalidate cached diagnostics for a URI (e.g. after disk file modification).
+   */
+  invalidate(uri: string): void {
+    this.diagnostics.delete(uri);
+    this.lastUpdate.delete(uri);
+    this.versions.delete(uri);
+  }
+
+  /**
    * Wait for diagnostics to stabilize (no updates for `idleTime` ms).
    * Used as fallback when textDocument/diagnostic is not supported.
    */

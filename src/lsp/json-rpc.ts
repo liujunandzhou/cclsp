@@ -22,10 +22,10 @@ export type MessageHandler = (message: LSPMessage) => void;
 export class JsonRpcTransport {
   private nextId = 1;
   private pendingRequests: Map<
-    number,
+    number | string,
     { resolve: (value: unknown) => void; reject: (reason?: unknown) => void }
   > = new Map();
-  private buffer = '';
+  private buffer: Buffer = Buffer.alloc(0);
 
   constructor(
     private readonly process: ChildProcess,
@@ -36,27 +36,31 @@ export class JsonRpcTransport {
 
   /**
    * Set up the stdout data handler for Content-Length framing.
-   * Parses incoming data into complete JSON-RPC messages.
+   * Uses byte-accurate Buffer slicing per LSP spec (UTF-8 Content-Length).
    */
   private setupStdoutHandler(): void {
-    this.process.stdout?.on('data', (data: Buffer) => {
-      this.buffer += data.toString();
+    const headerSep = Buffer.from('\r\n\r\n');
 
-      while (this.buffer.includes('\r\n\r\n')) {
-        const headerEndIndex = this.buffer.indexOf('\r\n\r\n');
-        const headerPart = this.buffer.substring(0, headerEndIndex);
-        const contentLengthMatch = headerPart.match(/Content-Length: (\d+)/);
+    this.process.stdout?.on('data', (data: Buffer | string) => {
+      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf-8');
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+
+      while (true) {
+        const headerEndIndex = this.buffer.indexOf(headerSep);
+        if (headerEndIndex === -1) break;
+
+        const headerPart = this.buffer.subarray(0, headerEndIndex).toString('ascii');
+        const contentLengthMatch = headerPart.match(/Content-Length:\s*(\d+)/i);
 
         if (contentLengthMatch?.[1]) {
-          const contentLength = Number.parseInt(contentLengthMatch[1]);
+          const contentLength = Number.parseInt(contentLengthMatch[1], 10);
           const messageStart = headerEndIndex + 4;
 
           if (this.buffer.length >= messageStart + contentLength) {
-            const messageContent = this.buffer.substring(
-              messageStart,
-              messageStart + contentLength
-            );
-            this.buffer = this.buffer.substring(messageStart + contentLength);
+            const messageContent = this.buffer
+              .subarray(messageStart, messageStart + contentLength)
+              .toString('utf-8');
+            this.buffer = this.buffer.subarray(messageStart + contentLength);
 
             try {
               const message: LSPMessage = JSON.parse(messageContent);
@@ -68,18 +72,19 @@ export class JsonRpcTransport {
             break;
           }
         } else {
-          this.buffer = this.buffer.substring(headerEndIndex + 4);
+          this.buffer = this.buffer.subarray(headerEndIndex + 4);
         }
       }
     });
   }
 
   /**
-   * Handle an incoming message: correlate responses, delegate the rest.
+   * Handle an incoming message: correlate responses, delegate requests & notifications.
    */
   private handleIncoming(message: LSPMessage): void {
-    // Response correlation: match responses to pending requests
-    if (message.id && this.pendingRequests.has(message.id)) {
+    // Only correlate responses (JSON-RPC responses never have a `method` field;
+    // server-initiated requests have both `id` and `method` and must not collide).
+    if (!message.method && message.id !== undefined && this.pendingRequests.has(message.id)) {
       const request = this.pendingRequests.get(message.id);
       if (!request) return;
       const { resolve, reject } = request;
@@ -90,6 +95,7 @@ export class JsonRpcTransport {
       } else {
         resolve(message.result);
       }
+      return;
     }
 
     // Delegate notifications and server-initiated requests to the handler

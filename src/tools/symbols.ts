@@ -1,11 +1,75 @@
+import type { LSPClient } from '../lsp-client.js';
+import { isDocumentSymbolArray } from '../lsp/operations.js';
+import type { DocumentSymbol } from '../lsp/types.js';
 import { uriToPath } from '../utils.js';
 import { resolvePath, textResult } from './helpers.js';
 import type { ToolDefinition } from './registry.js';
 
+function formatDocumentSymbols(
+  symbols: DocumentSymbol[],
+  client: LSPClient,
+  depth = 0
+): string[] {
+  const lines: string[] = [];
+  const indent = '  '.repeat(depth);
+  for (const sym of symbols) {
+    const { start } = sym.selectionRange;
+    const detail = sym.detail ? ` — ${sym.detail}` : '';
+    lines.push(
+      `${indent}• ${sym.name} (${client.symbolKindToString(sym.kind)}) at line ${start.line + 1}:${start.character + 1}${detail}`
+    );
+    if (sym.children && sym.children.length > 0) {
+      lines.push(...formatDocumentSymbols(sym.children, client, depth + 1));
+    }
+  }
+  return lines;
+}
+
+export const getDocumentSymbolsTool: ToolDefinition = {
+  name: 'get_document_symbols',
+  description:
+    'Get all symbols (functions, classes, methods, variables, types) defined in a file as a structured outline.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      file_path: {
+        type: 'string',
+        description: 'The path to the file',
+      },
+    },
+    required: ['file_path'],
+  },
+  handler: async (args, client) => {
+    const { file_path } = args as { file_path: string };
+    const absolutePath = resolvePath(file_path);
+
+    try {
+      const symbols = await client.getDocumentSymbols(absolutePath);
+
+      if (symbols.length === 0) {
+        return textResult(`No symbols found in ${file_path}`);
+      }
+
+      const lines = isDocumentSymbolArray(symbols)
+        ? formatDocumentSymbols(symbols, client)
+        : symbols.map((sym) => {
+            const { start } = sym.location.range;
+            return `• ${sym.name} (${client.symbolKindToString(sym.kind)}) at line ${start.line + 1}:${start.character + 1}`;
+          });
+
+      return textResult(`Symbols in ${file_path}:\n\n${lines.join('\n')}`);
+    } catch (error) {
+      return textResult(
+        `Error getting document symbols: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  },
+};
+
 export const findWorkspaceSymbolsTool: ToolDefinition = {
   name: 'find_workspace_symbols',
   description:
-    'Search for symbols across the entire workspace by name. Returns matching symbols from all files.',
+    'Search for symbols across the entire workspace by name. Queries all running language servers (or targets the server for an optional file_path).',
   inputSchema: {
     type: 'object',
     properties: {
@@ -13,14 +77,21 @@ export const findWorkspaceSymbolsTool: ToolDefinition = {
         type: 'string',
         description: 'The symbol name or pattern to search for',
       },
+      file_path: {
+        type: 'string',
+        description: 'Optional file path to target (or start) the corresponding language server',
+      },
     },
     required: ['query'],
   },
   handler: async (args, client) => {
-    const { query } = args as { query: string };
+    const { query, file_path } = args as { query: string; file_path?: string };
 
     try {
-      const symbols = await client.workspaceSymbol(query);
+      const symbols = await client.workspaceSymbol(
+        query,
+        file_path ? resolvePath(file_path) : undefined
+      );
 
       if (symbols.length === 0) {
         return textResult(`No symbols found matching "${query}"`);
@@ -235,6 +306,7 @@ export const getOutgoingCallsTool: ToolDefinition = {
 };
 
 export const symbolTools: ToolDefinition[] = [
+  getDocumentSymbolsTool,
   findWorkspaceSymbolsTool,
   prepareCallHierarchyTool,
   getIncomingCallsTool,

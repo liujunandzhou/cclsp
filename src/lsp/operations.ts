@@ -134,6 +134,51 @@ export function isDocumentSymbolArray(
   return 'range' in firstSymbol && 'selectionRange' in firstSymbol;
 }
 
+export function findIdentifierPositionsInFile(
+  filePath: string,
+  symbolName: string,
+  targetLine1Indexed?: number,
+  maxMatches = 10
+): Position[] {
+  if (!symbolName) return [];
+  try {
+    const fileContent = readFileSync(filePath, 'utf-8');
+    const lines = fileContent.split('\n');
+    const escaped = symbolName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, 'g');
+    const positions: Position[] = [];
+
+    const startLine = targetLine1Indexed !== undefined ? Math.max(0, targetLine1Indexed - 1) : 0;
+    const endLine =
+      targetLine1Indexed !== undefined
+        ? Math.min(lines.length - 1, targetLine1Indexed - 1)
+        : lines.length - 1;
+
+    for (let lineNum = startLine; lineNum <= endLine && positions.length < maxMatches; lineNum++) {
+      const line = lines[lineNum];
+      if (!line) continue;
+      const trimmed = line.trimStart();
+      // Skip obvious full-line comments when scanning the whole file
+      if (
+        targetLine1Indexed === undefined &&
+        (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*'))
+      ) {
+        continue;
+      }
+      regex.lastIndex = 0;
+      for (let match = regex.exec(line); match !== null; match = regex.exec(line)) {
+        positions.push({ line: lineNum, character: match.index });
+        if (positions.length >= maxMatches) break;
+      }
+    }
+
+    return positions;
+  } catch (error) {
+    logger.debug(`[DEBUG findIdentifierPositionsInFile] Error reading ${filePath}: ${error}\n`);
+    return [];
+  }
+}
+
 export function findSymbolPositionInFile(filePath: string, symbol: SymbolInformation): Position {
   try {
     const fileContent = readFileSync(filePath, 'utf-8');
@@ -187,6 +232,22 @@ export function findSymbolPositionInFile(filePath: string, symbol: SymbolInforma
 
 // --- LSP Operations ---
 
+function normalizeLocation(loc: unknown): Location | null {
+  if (!loc || typeof loc !== 'object') return null;
+  const obj = loc as Record<string, unknown>;
+  if (typeof obj.uri === 'string' && obj.range && typeof obj.range === 'object') {
+    return { uri: obj.uri, range: obj.range as Location['range'] };
+  }
+  // Support LSP LocationLink (`targetUri` + `targetSelectionRange` / `targetRange`)
+  if (typeof obj.targetUri === 'string') {
+    const range = (obj.targetSelectionRange ?? obj.targetRange) as Location['range'] | undefined;
+    if (range) {
+      return { uri: obj.targetUri, range };
+    }
+  }
+  return null;
+}
+
 export async function findDefinition(
   serverState: ServerState,
   filePath: string,
@@ -224,22 +285,11 @@ export async function findDefinition(
 
   if (Array.isArray(result)) {
     logger.debug(`[DEBUG findDefinition] Array result with ${result.length} locations\n`);
-    if (result.length > 0) {
-      logger.debug(
-        `[DEBUG findDefinition] First location: ${JSON.stringify(result[0], null, 2)}\n`
-      );
-    }
-    return result.map((loc: LSPLocation) => ({
-      uri: loc.uri,
-      range: loc.range,
-    }));
+    return result.map(normalizeLocation).filter((loc): loc is Location => loc !== null);
   }
-  if (result && typeof result === 'object' && 'uri' in result) {
-    logger.debug(
-      `[DEBUG findDefinition] Single location result: ${JSON.stringify(result, null, 2)}\n`
-    );
-    const location = result as LSPLocation;
-    return [{ uri: location.uri, range: location.range }];
+  const single = normalizeLocation(result);
+  if (single) {
+    return [single];
   }
 
   logger.debug('[DEBUG findDefinition] No definition found or unexpected result format\n');
@@ -568,9 +618,16 @@ export async function getDiagnostics(
   logger.debug(`[DEBUG getDiagnostics] Requesting diagnostics for ${filePath}\n`);
 
   await serverState.initializationPromise;
-  await serverState.documentManager.ensureOpen(filePath);
+  const wasOpenedOrSynced = await serverState.documentManager.ensureOpen(filePath);
 
   const fileUri = pathToUri(filePath);
+  if (wasOpenedOrSynced) {
+    // Allow push-based servers a brief window to publish fresh diagnostics after didOpen/didChange
+    await serverState.diagnosticsCache.waitForIdle(fileUri, {
+      maxWaitTime: 1000,
+      idleTime: 150,
+    });
+  }
   const cachedDiagnostics = serverState.diagnosticsCache.get(fileUri);
 
   if (cachedDiagnostics !== undefined) {
@@ -738,14 +795,11 @@ export async function findImplementation(
   );
 
   if (Array.isArray(result)) {
-    return result.map((loc: LSPLocation) => ({
-      uri: loc.uri,
-      range: loc.range,
-    }));
+    return result.map(normalizeLocation).filter((loc): loc is Location => loc !== null);
   }
-  if (result && typeof result === 'object' && 'uri' in result) {
-    const location = result as LSPLocation;
-    return [{ uri: location.uri, range: location.range }];
+  const single = normalizeLocation(result);
+  if (single) {
+    return [single];
   }
 
   return [];

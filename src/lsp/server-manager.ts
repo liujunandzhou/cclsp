@@ -102,9 +102,11 @@ export class ServerManager {
     if (!command) {
       throw new Error('No command specified in server config');
     }
+    const workspaceRoot = serverConfig.rootDir || serverConfig.workspaceFolder || process.cwd();
     const childProcess = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: serverConfig.rootDir || process.cwd(),
+      cwd: workspaceRoot,
+      env: serverConfig.env ? { ...process.env, ...serverConfig.env } : process.env,
     });
 
     let initializationResolve: (() => void) | undefined;
@@ -125,8 +127,11 @@ export class ServerManager {
       this.handleMessage(message, serverState);
     });
 
-    const documentManager = new DocumentManager(transport);
     const diagnosticsCache = new DiagnosticsCache();
+    const documentManager = new DocumentManager(transport, {
+      extensionToLanguage: serverConfig.extensionToLanguage,
+      onFileChanged: (uri) => diagnosticsCache.invalidate(uri),
+    });
 
     const serverState: ServerState = {
       process: childProcess,
@@ -192,14 +197,17 @@ export class ServerManager {
           synchronization: {
             didOpen: true,
             didChange: true,
+            didSave: true,
             didClose: true,
           },
           definition: { linkSupport: false },
+          implementation: { linkSupport: false },
           references: {
             includeDeclaration: true,
             dynamicRegistration: false,
           },
           rename: { prepareSupport: false },
+          callHierarchy: { dynamicRegistration: false },
           documentSymbol: {
             symbolKind: {
               valueSet: [
@@ -226,12 +234,14 @@ export class ServerManager {
             documentChanges: true,
           },
           workspaceFolders: true,
+          configuration: true,
+          symbol: {},
         },
       },
-      rootUri: pathToUri(serverConfig.rootDir || process.cwd()),
+      rootUri: pathToUri(workspaceRoot),
       workspaceFolders: [
         {
-          uri: pathToUri(serverConfig.rootDir || process.cwd()),
+          uri: pathToUri(workspaceRoot),
           name: 'workspace',
         },
       ],
@@ -268,36 +278,84 @@ export class ServerManager {
       ? adapter.customizeInitializeParams(initializeParams)
       : initializeParams;
 
-    const initResult = await transport.sendRequest('initialize', finalParams);
+    const initTimeout = serverConfig.startupTimeout ?? 30000;
+    await transport.sendRequest('initialize', finalParams, initTimeout);
 
-    // Send the initialized notification after receiving the initialize response
+    // Send the initialized notification after receiving the initialize response.
+    // Per LSP spec, servers do not send an `initialized` notification back, so the
+    // server is ready as soon as initialize completes and `initialized` is sent.
     transport.sendNotification('initialized', {});
 
-    // Wait for the server to send the initialized notification back with timeout
-    const INITIALIZATION_TIMEOUT = 3000; // 3 seconds
-    try {
-      await Promise.race([
-        initializationPromise,
-        new Promise<void>((_, reject) =>
-          setTimeout(() => reject(new Error('Initialization timeout')), INITIALIZATION_TIMEOUT)
-        ),
-      ]);
-    } catch (error) {
-      // If timeout or initialization fails, mark as initialized anyway
-      logger.debug(
-        `[DEBUG startServer] Initialization timeout or failed for ${serverConfig.command.join(' ')}, proceeding anyway: ${error}\n`
-      );
-      serverState.initialized = true;
-      if (serverState.initializationResolve) {
-        serverState.initializationResolve();
-        serverState.initializationResolve = undefined;
-      }
+    // Push workspace settings if provided (Claude Code `.lsp.json` `settings` field)
+    if (serverConfig.settings !== undefined) {
+      transport.sendNotification('workspace/didChangeConfiguration', {
+        settings: serverConfig.settings,
+      });
+    }
+
+    serverState.initialized = true;
+    if (serverState.initializationResolve) {
+      serverState.initializationResolve();
+      serverState.initializationResolve = undefined;
     }
 
     // Set up auto-restart timer if configured
     this.setupRestartTimer(serverState);
 
     return serverState;
+  }
+
+  private resolveConfigurationSection(settings: unknown, section?: string): unknown {
+    if (settings === undefined || settings === null) return {};
+    if (!section) return settings;
+    const parts = section.split('.');
+    let current: unknown = settings;
+    for (const part of parts) {
+      if (current && typeof current === 'object' && part in (current as Record<string, unknown>)) {
+        current = (current as Record<string, unknown>)[part];
+      } else {
+        return {};
+      }
+    }
+    return current ?? {};
+  }
+
+  private handleServerRequest(message: LSPMessage, serverState: ServerState): void {
+    if (message.id === undefined || !message.method) return;
+
+    if (message.method === 'workspace/configuration') {
+      const params = message.params as { items?: Array<{ section?: string }> } | undefined;
+      const items = params?.items ?? [];
+      const result = items.map((item) =>
+        this.resolveConfigurationSection(serverState.config.settings, item.section)
+      );
+      serverState.transport.sendMessage({
+        jsonrpc: '2.0',
+        id: message.id,
+        result,
+      });
+      return;
+    }
+
+    if (message.method === 'workspace/workspaceFolders') {
+      const workspaceRoot =
+        serverState.config.rootDir || serverState.config.workspaceFolder || process.cwd();
+      serverState.transport.sendMessage({
+        jsonrpc: '2.0',
+        id: message.id,
+        result: [{ uri: pathToUri(workspaceRoot), name: 'workspace' }],
+      });
+      return;
+    }
+
+    // Acknowledge standard server-initiated requests (client/registerCapability,
+    // client/unregisterCapability, window/workDoneProgress/create, etc.) so LSP
+    // servers never deadlock waiting for a response.
+    serverState.transport.sendMessage({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: null,
+    });
   }
 
   private handleMessage(message: LSPMessage, serverState?: ServerState) {
@@ -307,11 +365,10 @@ export class ServerManager {
       const { adapter } = serverState;
 
       // Try adapter-specific handlers first for custom requests
-      if (message.id && adapter?.handleRequest) {
+      if (message.id !== undefined && adapter?.handleRequest) {
         adapter
           .handleRequest(message.method, message.params, serverState)
           .then((result) => {
-            // Send response back to server via transport
             serverState.transport.sendMessage({
               jsonrpc: '2.0',
               id: message.id,
@@ -319,16 +376,22 @@ export class ServerManager {
             });
           })
           .catch((error) => {
-            // Adapter didn't handle it, fall through to standard handling
             logger.debug(
               `[DEBUG handleMessage] Adapter did not handle request: ${message.method} - ${error}\n`
             );
+            this.handleServerRequest(message, serverState);
           });
         return;
       }
 
+      // Handle server-to-client requests so servers never hang waiting for a reply
+      if (message.id !== undefined) {
+        this.handleServerRequest(message, serverState);
+        return;
+      }
+
       // Try adapter-specific notification handlers
-      if (!message.id && adapter?.handleNotification) {
+      if (adapter?.handleNotification) {
         const handled = adapter.handleNotification(message.method, message.params, serverState);
         if (handled) {
           return;

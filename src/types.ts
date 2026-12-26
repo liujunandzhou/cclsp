@@ -2,12 +2,32 @@ export interface LSPServerConfig {
   extensions: string[];
   command: string[];
   rootDir?: string;
+  workspaceFolder?: string; // Claude Code .lsp.json alias for rootDir
   restartInterval?: number; // in minutes, optional auto-restart interval
   initializationOptions?: unknown; // LSP initialization options
+  settings?: unknown; // LSP workspace/didChangeConfiguration & workspace/configuration settings
+  env?: Record<string, string>; // Environment variables for the LSP subprocess
+  startupTimeout?: number; // Timeout in ms for LSP initialize handshake
+  extensionToLanguage?: Record<string, string>; // Optional extension -> LSP languageId mapping
+}
+
+export interface ClaudeLSPServerEntry {
+  command: string;
+  args?: string[];
+  extensionToLanguage: Record<string, string>;
+  transport?: 'stdio' | 'socket';
+  env?: Record<string, string>;
+  initializationOptions?: unknown;
+  settings?: unknown;
+  workspaceFolder?: string;
+  startupTimeout?: number;
+  restartOnCrash?: boolean;
+  maxRestarts?: number;
 }
 
 export interface Config {
   servers: LSPServerConfig[];
+  claudePlugins?: boolean;
 }
 
 export interface Position {

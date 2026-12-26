@@ -3,6 +3,7 @@ export type {
   CallHierarchyIncomingCall,
   CallHierarchyItem,
   CallHierarchyOutgoingCall,
+  ClaudeLSPServerEntry,
   CodeDescription,
   Config,
   DefinitionResult,
@@ -75,6 +76,7 @@ export interface ServerState {
   diagnosticsCache: {
     update(uri: string, items: Diagnostic[], version?: number): void;
     get(uri: string): Diagnostic[] | undefined;
+    invalidate?(uri: string): void;
     waitForIdle(
       uri: string,
       options?: {

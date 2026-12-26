@@ -10,6 +10,7 @@ import {
   findReferences as opsFindReferences,
   findSymbolsByName as opsFindSymbolsByName,
   getDiagnostics as opsGetDiagnostics,
+  getDocumentSymbols as opsGetDocumentSymbols,
   hover as opsHover,
   incomingCalls as opsIncomingCalls,
   outgoingCalls as opsOutgoingCalls,
@@ -25,6 +26,7 @@ import type {
   CallHierarchyOutgoingCall,
   Config,
   Diagnostic,
+  DocumentSymbol,
   LSPServerConfig,
   Location,
   Position,
@@ -268,6 +270,11 @@ export class LSPClient {
     return opsFindSymbolsByName(serverState, filePath, symbolName, symbolKind);
   }
 
+  async getDocumentSymbols(filePath: string): Promise<DocumentSymbol[] | SymbolInformation[]> {
+    const serverState = await this.getServer(filePath);
+    return opsGetDocumentSymbols(serverState, filePath);
+  }
+
   async getDiagnostics(filePath: string): Promise<Diagnostic[]> {
     const serverState = await this.getServer(filePath);
     return opsGetDiagnostics(serverState, filePath);
@@ -284,17 +291,30 @@ export class LSPClient {
     return opsHover(serverState, filePath, position);
   }
 
-  async workspaceSymbol(query: string): Promise<SymbolInformation[]> {
+  async workspaceSymbol(query: string, filePath?: string): Promise<SymbolInformation[]> {
+    if (filePath) {
+      const serverState = await this.getServer(filePath);
+      return opsWorkspaceSymbol(serverState, query);
+    }
+
     const servers = Array.from(this.serverManager.getRunningServers().values());
     if (servers.length === 0) {
       logger.debug('[workspaceSymbol] No LSP servers running\n');
       return [];
     }
 
-    const serverState = servers[0];
-    if (!serverState) return [];
+    const results = await Promise.all(
+      servers.map(async (serverState) => {
+        try {
+          return await opsWorkspaceSymbol(serverState, query);
+        } catch (error) {
+          logger.debug(`[workspaceSymbol] Server query failed: ${error}\n`);
+          return [];
+        }
+      })
+    );
 
-    return opsWorkspaceSymbol(serverState, query);
+    return results.flat();
   }
 
   async findImplementation(filePath: string, position: Position): Promise<Location[]> {
