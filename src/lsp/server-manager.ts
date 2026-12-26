@@ -6,6 +6,7 @@ import { adapterRegistry } from './adapters/registry.js';
 import { DiagnosticsCache } from './diagnostics.js';
 import { DocumentManager } from './document-manager.js';
 import { JsonRpcTransport } from './json-rpc.js';
+import { type ProgressParams, ProgressTracker } from './progress.js';
 import type {
   Diagnostic,
   InitializeParams,
@@ -28,6 +29,8 @@ import type {
 export class ServerManager {
   private readonly servers: Map<string, ServerState> = new Map();
   private readonly serversStarting: Map<string, Promise<ServerState>> = new Map();
+  private readonly crashTracker: Map<string, { count: number; lastCrashAt: number }> = new Map();
+  private readonly crashRestartTimers: Map<string, NodeJS.Timeout> = new Map();
 
   /**
    * Get or start a server for the given config.
@@ -84,10 +87,15 @@ export class ServerManager {
    * Terminate all running servers and clean up resources.
    */
   dispose(): void {
+    for (const timer of this.crashRestartTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.crashRestartTimers.clear();
     for (const serverState of this.servers.values()) {
       if (serverState.restartTimer) {
         clearTimeout(serverState.restartTimer);
       }
+      serverState.progressTracker?.reset();
       serverState.process.kill();
     }
     this.servers.clear();
@@ -128,9 +136,11 @@ export class ServerManager {
     });
 
     const diagnosticsCache = new DiagnosticsCache();
+    const progressTracker = new ProgressTracker();
     const documentManager = new DocumentManager(transport, {
       extensionToLanguage: serverConfig.extensionToLanguage,
       onFileChanged: (uri) => diagnosticsCache.invalidate(uri),
+      onAnyFileChanged: () => diagnosticsCache.invalidateAll(),
     });
 
     const serverState: ServerState = {
@@ -143,6 +153,7 @@ export class ServerManager {
       config: serverConfig,
       restartTimer: undefined,
       diagnosticsCache,
+      progressTracker,
       adapter,
     };
 
@@ -168,6 +179,7 @@ export class ServerManager {
 
       // Reject any pending requests so callers get errors instead of hanging
       transport.rejectAllPending(`LSP server process exited (code: ${code}, signal: ${signal})`);
+      progressTracker.reset();
 
       // Clean up state so next request triggers a fresh server start
       // (no-op for intentional restarts since restartServer already deleted the key)
@@ -176,15 +188,25 @@ export class ServerManager {
         serverState.restartTimer = undefined;
       }
       this.servers.delete(key);
+
+      // Optional crash auto-restart with circuit breaker (Claude Code `.lsp.json` parity)
+      if (!wasIntentional && serverConfig.restartOnCrash) {
+        this.scheduleCrashRestart(key, serverConfig, serverState.startTime);
+      }
     });
 
-    childProcess.on('error', (error) => {
+    childProcess.on('error', (error: NodeJS.ErrnoException) => {
       const key = JSON.stringify(serverConfig);
       const desc = serverConfig.command.join(' ');
-      logger.error(`LSP server process error: ${desc}: ${error}\n`);
+      const message =
+        error.code === 'ENOENT'
+          ? `LSP server binary "${command}" not found in PATH. Install it or update your LSP config.`
+          : `LSP server process error: ${error.message}`;
+      logger.error(`${desc}: ${message}\n`);
 
       // Reject pending requests and clean up so next request starts fresh
-      transport.rejectAllPending(`LSP server process error: ${error.message}`);
+      transport.rejectAllPending(message);
+      progressTracker.reset();
       this.servers.delete(key);
     });
 
@@ -235,7 +257,11 @@ export class ServerManager {
           },
           workspaceFolders: true,
           configuration: true,
+          didChangeWatchedFiles: { dynamicRegistration: false },
           symbol: {},
+        },
+        window: {
+          workDoneProgress: true,
         },
       },
       rootUri: pathToUri(workspaceRoot),
@@ -348,9 +374,21 @@ export class ServerManager {
       return;
     }
 
+    if (message.method === 'window/workDoneProgress/create') {
+      const params = message.params as { token?: string | number } | undefined;
+      if (params?.token !== undefined) {
+        serverState.progressTracker?.registerToken(params.token);
+      }
+      serverState.transport.sendMessage({
+        jsonrpc: '2.0',
+        id: message.id,
+        result: null,
+      });
+      return;
+    }
+
     // Acknowledge standard server-initiated requests (client/registerCapability,
-    // client/unregisterCapability, window/workDoneProgress/create, etc.) so LSP
-    // servers never deadlock waiting for a response.
+    // client/unregisterCapability, etc.) so LSP servers never deadlock waiting for a response.
     serverState.transport.sendMessage({
       jsonrpc: '2.0',
       id: message.id,
@@ -408,6 +446,9 @@ export class ServerManager {
           resolve();
           serverState.initializationResolve = undefined;
         }
+      } else if (message.method === '$/progress') {
+        const params = message.params as ProgressParams;
+        serverState.progressTracker?.handleProgress(params);
       } else if (message.method === 'textDocument/publishDiagnostics') {
         // Handle diagnostic notifications from the server
         const params = message.params as {
@@ -423,6 +464,46 @@ export class ServerManager {
         }
       }
     }
+  }
+
+  private scheduleCrashRestart(
+    key: string,
+    serverConfig: LSPServerConfig,
+    lastStartTime: number
+  ): void {
+    const maxRestarts = serverConfig.maxRestarts ?? 3;
+    const now = Date.now();
+    const healthyDurationMs = now - lastStartTime;
+    const existing = this.crashTracker.get(key);
+
+    // Reset crash counter if server stayed healthy for at least 60 seconds
+    const nextCount = healthyDurationMs >= 60_000 ? 1 : (existing?.count ?? 0) + 1;
+    this.crashTracker.set(key, { count: nextCount, lastCrashAt: now });
+
+    if (nextCount > maxRestarts) {
+      logger.error(
+        `LSP server ${serverConfig.command.join(' ')} exceeded maxRestarts (${maxRestarts}); stopping automatic restarts.\n`
+      );
+      return;
+    }
+
+    const backoffMs = Math.min(1000 * 2 ** (nextCount - 1), 15_000);
+    logger.warn(
+      `Scheduling crash restart #${nextCount}/${maxRestarts} for ${serverConfig.command.join(' ')} in ${backoffMs}ms\n`
+    );
+
+    const prevTimer = this.crashRestartTimers.get(key);
+    if (prevTimer) clearTimeout(prevTimer);
+
+    const timer = setTimeout(() => {
+      this.crashRestartTimers.delete(key);
+      this.getServer(serverConfig).catch((error) => {
+        logger.error(
+          `Automatic crash restart failed for ${serverConfig.command.join(' ')}: ${error}\n`
+        );
+      });
+    }, backoffMs);
+    this.crashRestartTimers.set(key, timer);
   }
 
   private setupRestartTimer(serverState: ServerState): void {

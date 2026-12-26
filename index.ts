@@ -11,6 +11,7 @@ import { refactoringTools } from './src/tools/refactoring.js';
 import { registerTools } from './src/tools/registry.js';
 import { serverTools } from './src/tools/server.js';
 import { symbolTools } from './src/tools/symbols.js';
+import { createUnifiedLspTool } from './src/tools/unified.js';
 import { VERSION } from './src/version.js';
 
 // Handle subcommands
@@ -55,7 +56,10 @@ const allTools = [
   ...serverTools,
 ];
 
-registerTools(server, allTools, lspClient);
+const activeTools =
+  process.env.CCLSP_UNIFIED_TOOL === '1' ? [createUnifiedLspTool(allTools)] : allTools;
+
+registerTools(server, activeTools, lspClient);
 
 process.on('SIGINT', () => {
   lspClient.dispose();

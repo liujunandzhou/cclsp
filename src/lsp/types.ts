@@ -77,6 +77,7 @@ export interface ServerState {
     update(uri: string, items: Diagnostic[], version?: number): void;
     get(uri: string): Diagnostic[] | undefined;
     invalidate?(uri: string): void;
+    invalidateAll?(): void;
     waitForIdle(
       uri: string,
       options?: {
@@ -85,6 +86,17 @@ export interface ServerState {
         checkInterval?: number;
       }
     ): Promise<void>;
+  };
+  progressTracker?: {
+    registerToken(token: string | number): void;
+    handleProgress(params: {
+      token: string | number;
+      value?: { kind?: 'begin' | 'report' | 'end'; title?: string; message?: string };
+    }): void;
+    isBusy(): boolean;
+    getActiveTitles(): string[];
+    waitUntilIdle(maxWaitMs?: number): Promise<boolean>;
+    reset(): void;
   };
   adapter?: ServerAdapter;
 }

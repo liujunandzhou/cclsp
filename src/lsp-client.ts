@@ -3,6 +3,7 @@ import { join, normalize, relative } from 'node:path';
 import { loadGitignore, scanDirectoryForExtensions } from './file-scanner.js';
 import { logger } from './logger.js';
 import { loadConfig } from './lsp/config.js';
+import { detectProjectRoot } from './lsp/project-root.js';
 import {
   getValidSymbolKinds,
   findDefinition as opsFindDefinition,
@@ -223,9 +224,25 @@ export class LSPClient {
       throw new Error(`No LSP server configured for file: ${filePath}`);
     }
 
-    logger.debug(`[getServer] Found server config: ${serverConfig.command.join(' ')}\n`);
+    // Automatically resolve per-project rootDir when config uses default/unset rootDir
+    // so multi-repo parent workspaces isolate LSP instances by project root.
+    let effectiveConfig = serverConfig;
+    const configuredRoot = serverConfig.rootDir ?? serverConfig.workspaceFolder;
+    if (!configuredRoot || configuredRoot === '.') {
+      const detectedRoot = detectProjectRoot(filePath, serverConfig.rootMarkers);
+      if (detectedRoot) {
+        effectiveConfig = {
+          ...serverConfig,
+          rootDir: detectedRoot,
+        };
+      }
+    }
 
-    return this.serverManager.getServer(serverConfig);
+    logger.debug(
+      `[getServer] Found server config: ${effectiveConfig.command.join(' ')} (rootDir: ${effectiveConfig.rootDir || '.'})\n`
+    );
+
+    return this.serverManager.getServer(effectiveConfig);
   }
 
   async findDefinition(filePath: string, position: Position): Promise<Location[]> {

@@ -270,30 +270,31 @@ export async function findDefinition(
   logger.debug('[DEBUG findDefinition] Sending textDocument/definition request\n');
   const method = 'textDocument/definition';
   const timeout = serverState.adapter?.getTimeout?.(method) ?? 30000;
-  const result = await serverState.transport.sendRequest(
-    method,
-    {
-      textDocument: { uri: pathToUri(filePath) },
-      position,
-    },
-    timeout
-  );
+  const sendDefRequest = async (): Promise<Location[]> => {
+    const result = await serverState.transport.sendRequest(
+      method,
+      {
+        textDocument: { uri: pathToUri(filePath) },
+        position,
+      },
+      timeout
+    );
+    if (Array.isArray(result)) {
+      return result.map(normalizeLocation).filter((loc): loc is Location => loc !== null);
+    }
+    const single = normalizeLocation(result);
+    return single ? [single] : [];
+  };
 
-  logger.debug(
-    `[DEBUG findDefinition] Result type: ${typeof result}, isArray: ${Array.isArray(result)}\n`
-  );
-
-  if (Array.isArray(result)) {
-    logger.debug(`[DEBUG findDefinition] Array result with ${result.length} locations\n`);
-    return result.map(normalizeLocation).filter((loc): loc is Location => loc !== null);
+  let locations = await sendDefRequest();
+  if (locations.length === 0 && serverState.progressTracker?.isBusy()) {
+    logger.debug(
+      `[DEBUG findDefinition] Empty result while server indexing (${serverState.progressTracker.getActiveTitles().join(', ')}); waiting...\n`
+    );
+    await serverState.progressTracker.waitUntilIdle(15000);
+    locations = await sendDefRequest();
   }
-  const single = normalizeLocation(result);
-  if (single) {
-    return [single];
-  }
-
-  logger.debug('[DEBUG findDefinition] No definition found or unexpected result format\n');
-  return [];
+  return locations;
 }
 
 export async function findReferences(
@@ -318,36 +319,34 @@ export async function findReferences(
 
   const method = 'textDocument/references';
   const timeout = serverState.adapter?.getTimeout?.(method) ?? 30000;
-  const result = await serverState.transport.sendRequest(
-    method,
-    {
-      textDocument: { uri: pathToUri(filePath) },
-      position,
-      context: { includeDeclaration },
-    },
-    timeout
-  );
+  const sendRefsRequest = async (): Promise<Location[]> => {
+    const result = await serverState.transport.sendRequest(
+      method,
+      {
+        textDocument: { uri: pathToUri(filePath) },
+        position,
+        context: { includeDeclaration },
+      },
+      timeout
+    );
+    if (Array.isArray(result)) {
+      return result.map((loc: LSPLocation) => ({
+        uri: loc.uri,
+        range: loc.range,
+      }));
+    }
+    return [];
+  };
 
-  logger.debug(
-    `[DEBUG] findReferences result type: ${typeof result}, isArray: ${Array.isArray(result)}, length: ${Array.isArray(result) ? result.length : 'N/A'}\n`
-  );
-
-  if (result && Array.isArray(result) && result.length > 0) {
-    logger.debug(`[DEBUG] First reference: ${JSON.stringify(result[0], null, 2)}\n`);
-  } else if (result === null || result === undefined) {
-    logger.debug('[DEBUG] findReferences returned null/undefined\n');
-  } else {
-    logger.debug(`[DEBUG] findReferences returned unexpected result: ${JSON.stringify(result)}\n`);
+  let locations = await sendRefsRequest();
+  if (locations.length === 0 && serverState.progressTracker?.isBusy()) {
+    logger.debug(
+      `[DEBUG findReferences] Empty result while server indexing (${serverState.progressTracker.getActiveTitles().join(', ')}); waiting...\n`
+    );
+    await serverState.progressTracker.waitUntilIdle(15000);
+    locations = await sendRefsRequest();
   }
-
-  if (Array.isArray(result)) {
-    return result.map((loc: LSPLocation) => ({
-      uri: loc.uri,
-      range: loc.range,
-    }));
-  }
-
-  return [];
+  return locations;
 }
 
 export async function renameSymbol(
@@ -762,13 +761,17 @@ export async function workspaceSymbol(
 
   const method = 'workspace/symbol';
   const timeout = serverState.adapter?.getTimeout?.(method) ?? 30000;
-  const result = await serverState.transport.sendRequest(method, { query }, timeout);
+  const sendWsRequest = async (): Promise<SymbolInformation[]> => {
+    const result = await serverState.transport.sendRequest(method, { query }, timeout);
+    return Array.isArray(result) ? (result as SymbolInformation[]) : [];
+  };
 
-  if (Array.isArray(result)) {
-    return result as SymbolInformation[];
+  let symbols = await sendWsRequest();
+  if (symbols.length === 0 && serverState.progressTracker?.isBusy()) {
+    await serverState.progressTracker.waitUntilIdle(15000);
+    symbols = await sendWsRequest();
   }
-
-  return [];
+  return symbols;
 }
 
 export async function findImplementation(

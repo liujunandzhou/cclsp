@@ -39,6 +39,15 @@ export class DiagnosticsCache {
   }
 
   /**
+   * Invalidate all cached diagnostics (e.g. when a referenced dependency file changed on disk).
+   */
+  invalidateAll(): void {
+    this.diagnostics.clear();
+    this.lastUpdate.clear();
+    this.versions.clear();
+  }
+
+  /**
    * Wait for diagnostics to stabilize (no updates for `idleTime` ms).
    * Used as fallback when textDocument/diagnostic is not supported.
    */

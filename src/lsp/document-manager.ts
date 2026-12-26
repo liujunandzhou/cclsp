@@ -6,6 +6,7 @@ import type { JsonRpcTransport } from './json-rpc.js';
 export interface DocumentManagerOptions {
   extensionToLanguage?: Record<string, string>;
   onFileChanged?: (uri: string) => void;
+  onAnyFileChanged?: (changedUris: string[]) => void;
 }
 
 /**
@@ -13,8 +14,8 @@ export interface DocumentManagerOptions {
  *
  * Handles:
  * - Opening files (textDocument/didOpen) with version tracking
- * - Automatic disk-change detection and syncing (textDocument/didChange + didSave)
- * - Syncing file changes (textDocument/didChange) with version increment
+ * - Automatic single-file and cross-file disk-change detection & syncing
+ *   (textDocument/didChange + didSave + didClose + workspace/didChangeWatchedFiles)
  * - Language ID mapping from file extensions (with custom overrides)
  * - Tracking which files are open and their current versions
  */
@@ -39,16 +40,34 @@ export class DocumentManager {
   }
 
   /**
-   * Ensure a file is open in the LSP server and up to date with disk.
-   * - If not open: reads the file, sends textDocument/didOpen, and returns true.
-   * - If already open and unchanged on disk: returns false.
-   * - If already open and modified on disk: sends textDocument/didChange + didSave,
-   *   notifies onFileChanged (e.g. to invalidate stale diagnostics), and returns true.
+   * Scan all currently open files on disk and sync any modified or deleted ones.
+   * Uses fast statSync checks so unchanged files cost near-zero overhead.
+   * Returns list of URIs that changed or were deleted.
    */
-  async ensureOpen(filePath: string): Promise<boolean> {
-    if (this.openFiles.has(filePath)) {
-      const prevStat = this.fileStats.get(filePath);
-      const currStat = this.readFileStat(filePath);
+  syncAllOpenFiles(): string[] {
+    const watchedEvents: Array<{ uri: string; type: number }> = [];
+    const changedUris: string[] = [];
+
+    for (const openPath of [...this.openFiles]) {
+      const prevStat = this.fileStats.get(openPath);
+      const currStat = this.readFileStat(openPath);
+
+      // File deleted from disk
+      if (!currStat && prevStat) {
+        const uri = pathToUri(openPath);
+        logger.debug(`[DEBUG syncAllOpenFiles] File deleted on disk, closing: ${openPath}\n`);
+        this.transport.sendNotification('textDocument/didClose', {
+          textDocument: { uri },
+        });
+        this.openFiles.delete(openPath);
+        this.fileVersions.delete(openPath);
+        this.fileContents.delete(openPath);
+        this.fileStats.delete(openPath);
+        watchedEvents.push({ uri, type: 3 }); // FileChangeType.Deleted
+        changedUris.push(uri);
+        this.options.onFileChanged?.(uri);
+        continue;
+      }
 
       if (
         prevStat &&
@@ -56,35 +75,62 @@ export class DocumentManager {
         prevStat.mtimeMs === currStat.mtimeMs &&
         prevStat.size === currStat.size
       ) {
-        logger.debug(`[DEBUG ensureOpen] File already open and unchanged: ${filePath}\n`);
-        return false;
+        continue;
       }
 
-      // Stat changed (or unavailable) — read disk content to confirm whether content changed
       try {
-        const diskContent = readFileSync(filePath, 'utf-8');
-        const prevContent = this.fileContents.get(filePath);
+        const diskContent = readFileSync(openPath, 'utf-8');
+        const prevContent = this.fileContents.get(openPath);
         if (currStat) {
-          this.fileStats.set(filePath, currStat);
+          this.fileStats.set(openPath, currStat);
         }
         if (diskContent === prevContent) {
-          logger.debug(`[DEBUG ensureOpen] File already open (content identical): ${filePath}\n`);
-          return false;
+          continue;
         }
 
-        logger.debug(`[DEBUG ensureOpen] File changed on disk, syncing: ${filePath}\n`);
-        this.sendChange(filePath, diskContent);
-        const uri = pathToUri(filePath);
+        const uri = pathToUri(openPath);
+        logger.debug(`[DEBUG syncAllOpenFiles] File changed on disk, syncing: ${openPath}\n`);
+        this.sendChange(openPath, diskContent);
         this.transport.sendNotification('textDocument/didSave', {
           textDocument: { uri },
           text: diskContent,
         });
+        watchedEvents.push({ uri, type: 2 }); // FileChangeType.Changed
+        changedUris.push(uri);
         this.options.onFileChanged?.(uri);
-        return true;
       } catch (error) {
-        logger.debug(`[DEBUG ensureOpen] Failed to check disk changes for ${filePath}: ${error}\n`);
-        return false;
+        logger.debug(`[DEBUG syncAllOpenFiles] Failed checking ${openPath}: ${error}\n`);
       }
+    }
+
+    if (watchedEvents.length > 0) {
+      this.transport.sendNotification('workspace/didChangeWatchedFiles', {
+        changes: watchedEvents,
+      });
+      this.options.onAnyFileChanged?.(changedUris);
+    }
+
+    return changedUris;
+  }
+
+  /**
+   * Ensure a file is open in the LSP server and all open files are up to date with disk.
+   * - First syncs any open files that were modified or deleted on disk.
+   * - If `filePath` is not open: reads the file, sends textDocument/didOpen, and returns true.
+   * - If `filePath` is already open: returns true iff any open file changed on disk, else false.
+   */
+  async ensureOpen(filePath: string): Promise<boolean> {
+    const changedUris = this.syncAllOpenFiles();
+
+    if (this.openFiles.has(filePath)) {
+      if (changedUris.length > 0) {
+        logger.debug(
+          `[DEBUG ensureOpen] Synced ${changedUris.length} changed open file(s) before accessing ${filePath}\n`
+        );
+        return true;
+      }
+      logger.debug(`[DEBUG ensureOpen] File already open and unchanged: ${filePath}\n`);
+      return false;
     }
 
     logger.debug(`[DEBUG ensureOpen] Opening file: ${filePath}\n`);

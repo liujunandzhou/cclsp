@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
 import { LANGUAGE_SERVERS, generateConfig } from './language-servers.js';
 import { buildMCPArgs, generateMCPCommand } from './setup.js';
 
@@ -12,11 +11,6 @@ interface GeneratedConfig {
     restartInterval?: number;
   }>;
 }
-
-// Mock fs module
-mock.module('node:fs', () => ({
-  writeFileSync: mock(() => {}),
-}));
 
 // Mock inquirer module
 const mockPrompt = mock(() => Promise.resolve({}));
@@ -198,7 +192,6 @@ describe('generateConfig', () => {
 describe('setup CLI integration', () => {
   beforeEach(() => {
     mockPrompt.mockClear();
-    (writeFileSync as unknown as ReturnType<typeof mock>).mockClear();
   });
 
   test('should handle language selection workflow', async () => {

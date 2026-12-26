@@ -3,7 +3,10 @@ export interface LSPServerConfig {
   command: string[];
   rootDir?: string;
   workspaceFolder?: string; // Claude Code .lsp.json alias for rootDir
+  rootMarkers?: string[]; // Optional marker filenames for automatic project-root detection
   restartInterval?: number; // in minutes, optional auto-restart interval
+  restartOnCrash?: boolean; // Automatically restart if server exits unexpectedly
+  maxRestarts?: number; // Max automatic crash restarts before giving up (default 3)
   initializationOptions?: unknown; // LSP initialization options
   settings?: unknown; // LSP workspace/didChangeConfiguration & workspace/configuration settings
   env?: Record<string, string>; // Environment variables for the LSP subprocess

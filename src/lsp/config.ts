@@ -54,6 +54,8 @@ export function convertClaudeLspServers(
     }
     if (entry.settings !== undefined) server.settings = entry.settings;
     if (entry.startupTimeout !== undefined) server.startupTimeout = entry.startupTimeout;
+    if (entry.restartOnCrash !== undefined) server.restartOnCrash = entry.restartOnCrash;
+    if (entry.maxRestarts !== undefined) server.maxRestarts = entry.maxRestarts;
 
     servers.push(server);
   }
