@@ -27,13 +27,19 @@ if (args.length > 0) {
     const { runDiagnosticsCli } = await import('./src/cli-diagnostics.js');
     const code = await runDiagnosticsCli(args.slice(1));
     process.exit(code);
+  } else if (subcommand === 'daemon') {
+    const { runDaemonCli } = await import('./src/daemon.js');
+    await runDaemonCli(args.slice(1));
+    // Daemon runs until SIGINT/SIGTERM; do not start stdio transport below
+    await new Promise(() => {});
   } else {
     console.error(`Unknown subcommand: ${subcommand}`);
     console.error('Available subcommands:');
     console.error('  setup        Configure cclsp for your project');
     console.error('  diagnostics  Run one-shot LSP diagnostics (CLI or edit-hook mode)');
+    console.error('  daemon       Run shared local Streamable HTTP MCP daemon');
     console.error('');
-    console.error('Run without arguments to start the MCP server.');
+    console.error('Run without arguments to start the stdio MCP server.');
     process.exit(1);
   }
 }

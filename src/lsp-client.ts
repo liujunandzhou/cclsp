@@ -440,6 +440,25 @@ export class LSPClient {
     }
   }
 
+  /**
+   * Snapshot of currently running LSP server instances (for daemon /healthz).
+   */
+  getStatus(): Array<{
+    command: string[];
+    extensions: string[];
+    workspaceRoot: string;
+    initialized: boolean;
+    lastUsedAt: number;
+  }> {
+    return Array.from(this.serverManager.getRunningServers().values()).map((state) => ({
+      command: state.config.command,
+      extensions: state.config.extensions,
+      workspaceRoot: state.workspaceRoot || state.config.rootDir || '.',
+      initialized: state.initialized,
+      lastUsedAt: state.lastUsedAt ?? state.startTime,
+    }));
+  }
+
   dispose(): void {
     this.serverManager.dispose();
   }

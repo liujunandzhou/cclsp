@@ -1,5 +1,6 @@
 import type { LSPServerConfig } from '../../types.js';
 import type { ServerAdapter } from '../types.js';
+import { GoplsAdapter } from './gopls.js';
 import { PyrightAdapter } from './pyright.js';
 import { RustAnalyzerAdapter } from './rust-analyzer.js';
 import { TypeScriptAdapter } from './typescript.js';
@@ -23,6 +24,7 @@ class AdapterRegistry {
       new PyrightAdapter(),
       new TypeScriptAdapter(),
       new RustAnalyzerAdapter(),
+      new GoplsAdapter(),
       // Add more built-in adapters here as needed
     ];
   }

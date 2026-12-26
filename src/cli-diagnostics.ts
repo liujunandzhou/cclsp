@@ -6,6 +6,8 @@ import type { Diagnostic } from './lsp/types.js';
 export interface DiagnosticsCliOptions {
   filePath?: string;
   configPath?: string;
+  daemonUrl?: string;
+  noDaemon?: boolean;
   json?: boolean;
   hook?: boolean;
 }
@@ -72,6 +74,10 @@ export function parseDiagnosticsArgs(argv: string[]): DiagnosticsCliOptions {
       opts.json = true;
     } else if (arg === '--hook') {
       opts.hook = true;
+    } else if (arg === '--no-daemon') {
+      opts.noDaemon = true;
+    } else if (arg === '--daemon-url' && argv[i + 1]) {
+      opts.daemonUrl = argv[++i];
     } else if (arg === '--config' && argv[i + 1]) {
       opts.configPath = argv[++i];
     } else if (arg && !arg.startsWith('-') && !opts.filePath) {
@@ -79,6 +85,33 @@ export function parseDiagnosticsArgs(argv: string[]): DiagnosticsCliOptions {
     }
   }
   return opts;
+}
+
+async function tryDaemonDiagnostics(
+  absolutePath: string,
+  daemonUrl: string
+): Promise<{ status: number; diagnostics?: Diagnostic[]; error?: string } | null> {
+  const endpoint = daemonUrl.replace(/\/+$/, '').endsWith('/diagnostics')
+    ? daemonUrl.replace(/\/+$/, '')
+    : `${daemonUrl.replace(/\/+$/, '')}/diagnostics`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 65000);
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: absolutePath }),
+        signal: controller.signal,
+      });
+      const data = (await resp.json()) as { diagnostics?: Diagnostic[]; error?: string };
+      return { status: resp.status, diagnostics: data.diagnostics, error: data.error };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -113,22 +146,11 @@ export async function runDiagnosticsCli(argv: string[]): Promise<number> {
     return 1;
   }
 
-  let client: LSPClient;
-  try {
-    client = new LSPClient(opts.configPath);
-  } catch (error) {
-    if (opts.hook) return 0;
-    console.error(`Failed to initialize cclsp: ${error instanceof Error ? error.message : String(error)}`);
-    return 1;
-  }
-
-  try {
-    const diagnostics = await client.getDiagnostics(absolutePath);
+  const emitDiagnostics = (diagnostics: Diagnostic[]): number => {
     const errors = diagnostics.filter((d) => d.severity === 1);
     const warnings = diagnostics.filter((d) => d.severity === 2);
 
     if (opts.hook) {
-      // Only emit output when there are actionable diagnostics (zero noise on clean edits)
       const actionable = diagnostics.filter((d) => !d.severity || d.severity <= 2);
       if (actionable.length > 0) {
         const summary = formatDiagnosticsSummary(targetFile, actionable);
@@ -168,6 +190,40 @@ export async function runDiagnosticsCli(argv: string[]): Promise<number> {
     }
 
     return errors.length > 0 ? 1 : 0;
+  };
+
+  // Prefer shared local cclsp daemon if running (instant warm diagnostics, no cold start)
+  if (!opts.noDaemon) {
+    const daemonUrl =
+      opts.daemonUrl || process.env.CCLSP_DAEMON_URL || 'http://127.0.0.1:37800';
+    const daemonRes = await tryDaemonDiagnostics(absolutePath, daemonUrl);
+    if (daemonRes) {
+      if (daemonRes.status === 200 && Array.isArray(daemonRes.diagnostics)) {
+        return emitDiagnostics(daemonRes.diagnostics);
+      }
+      if (daemonRes.status === 404 && opts.hook) {
+        return 0;
+      }
+      if (!opts.hook) {
+        console.error(`Diagnostics error: ${daemonRes.error || `HTTP ${daemonRes.status}`}`);
+        return 1;
+      }
+      return 0;
+    }
+  }
+
+  let client: LSPClient;
+  try {
+    client = new LSPClient(opts.configPath);
+  } catch (error) {
+    if (opts.hook) return 0;
+    console.error(`Failed to initialize cclsp: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+
+  try {
+    const diagnostics = await client.getDiagnostics(absolutePath);
+    return emitDiagnostics(diagnostics);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (opts.hook && msg.includes('No LSP server configured')) {

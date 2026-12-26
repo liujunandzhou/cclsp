@@ -8,7 +8,9 @@ import {
   formatDiagnosticsSummary,
   parseDiagnosticsArgs,
 } from './cli-diagnostics.js';
+import { createDaemonHttpServer, parseDaemonArgs } from './daemon.js';
 import type { LSPClient } from './lsp-client.js';
+import { GoplsAdapter } from './lsp/adapters/gopls.js';
 import { RustAnalyzerAdapter } from './lsp/adapters/rust-analyzer.js';
 import { TypeScriptAdapter } from './lsp/adapters/typescript.js';
 import { DiagnosticsCache } from './lsp/diagnostics.js';
@@ -408,6 +410,133 @@ describe('P0/P1 Claude LSP parity enhancements', () => {
       expect(map.size).toBe(1);
 
       manager.dispose();
+    });
+  });
+
+  describe('GoplsAdapter & Shared HTTP Daemon', () => {
+    it('gives gopls 60s timeout for heavy cold-start LSP operations', () => {
+      const adapter = new GoplsAdapter();
+      expect(adapter.matches({ extensions: ['go'], command: ['/usr/local/bin/gopls'] })).toBe(true);
+      expect(adapter.matches({ extensions: ['rs'], command: ['rust-analyzer'] })).toBe(false);
+      expect(adapter.getTimeout('textDocument/documentSymbol')).toBe(60000);
+      expect(adapter.getTimeout('textDocument/definition')).toBe(60000);
+      expect(adapter.getTimeout('textDocument/references')).toBe(60000);
+      expect(adapter.getTimeout('textDocument/hover')).toBeUndefined();
+    });
+
+    it('serves /healthz, /diagnostics, and multi-session Streamable HTTP /mcp', async () => {
+      expect(parseDaemonArgs(['--host', '127.0.0.1', '--port', '37800', '--config', 'a.json'])).toEqual({
+        host: '127.0.0.1',
+        port: 37800,
+        configPath: 'a.json',
+      });
+
+      const mockClient = {
+        getStatus: () => [
+          {
+            command: ['gopls'],
+            extensions: ['go'],
+            workspaceRoot: '/repo/a',
+            initialized: true,
+            lastUsedAt: Date.now(),
+          },
+        ],
+        getDiagnostics: jest.fn(async () => [
+          {
+            severity: 1,
+            message: 'type mismatch',
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+          },
+        ]),
+        workspaceSymbol: jest.fn(async () => [
+          {
+            name: 'SharedSym',
+            kind: 12,
+            location: {
+              uri: pathToUri('/repo/a/main.go'),
+              range: { start: { line: 2, character: 5 }, end: { line: 2, character: 14 } },
+            },
+          },
+        ]),
+        symbolKindToString: () => 'function',
+      } as unknown as LSPClient;
+
+      const unified = createUnifiedLspTool([...navigationTools, ...symbolTools]);
+      const { httpServer, closeAllSessions } = createDaemonHttpServer(mockClient, [unified]);
+
+      await new Promise<void>((resolveListen) => httpServer.listen(0, '127.0.0.1', resolveListen));
+      const addr = httpServer.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const base = `http://127.0.0.1:${port}`;
+
+      try {
+        // 1. /healthz
+        const hzResp = await fetch(`${base}/healthz`);
+        expect(hzResp.status).toBe(200);
+        const hz = (await hzResp.json()) as { ok: boolean; unified_tool: boolean; running_lsp_servers: unknown[] };
+        expect(hz.ok).toBe(true);
+        expect(hz.unified_tool).toBe(true);
+        expect(hz.running_lsp_servers).toHaveLength(1);
+
+        // 2. /diagnostics
+        const diagResp = await fetch(`${base}/diagnostics`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_path: '/repo/a/main.go' }),
+        });
+        expect(diagResp.status).toBe(200);
+        const diag = (await diagResp.json()) as { errors: number; count: number };
+        expect(diag.errors).toBe(1);
+        expect(diag.count).toBe(1);
+
+        // 3. /mcp stateful session initialize -> tools/list -> tools/call
+        const initResp = await fetch(`${base}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2024-11-05',
+              capabilities: {},
+              clientInfo: { name: 'test-client', version: '1.0' },
+            },
+          }),
+        });
+        expect(initResp.status).toBe(200);
+        const sessionId = initResp.headers.get('mcp-session-id');
+        expect(sessionId).toBeTruthy();
+
+        const callResp = await fetch(`${base}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            'mcp-session-id': sessionId || '',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'lsp',
+              arguments: { operation: 'find_workspace_symbols', query: 'SharedSym' },
+            },
+          }),
+        });
+        expect(callResp.status).toBe(200);
+        const callJson = (await callResp.json()) as {
+          result: { content: Array<{ text: string }> };
+        };
+        expect(callJson.result.content[0]?.text).toContain('SharedSym (function)');
+      } finally {
+        await closeAllSessions();
+        await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
+      }
     });
   });
 });
