@@ -1,6 +1,7 @@
 import type { LSPServerConfig } from '../../types.js';
 import type { ServerAdapter } from '../types.js';
 import { PyrightAdapter } from './pyright.js';
+import { RustAnalyzerAdapter } from './rust-analyzer.js';
 import { TypeScriptAdapter } from './typescript.js';
 import { VueLanguageServerAdapter } from './vue.js';
 
@@ -21,6 +22,7 @@ class AdapterRegistry {
       new VueLanguageServerAdapter(),
       new PyrightAdapter(),
       new TypeScriptAdapter(),
+      new RustAnalyzerAdapter(),
       // Add more built-in adapters here as needed
     ];
   }

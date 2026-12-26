@@ -620,11 +620,15 @@ export async function getDiagnostics(
   const wasOpenedOrSynced = await serverState.documentManager.ensureOpen(filePath);
 
   const fileUri = pathToUri(filePath);
+  if (serverState.progressTracker?.isBusy()) {
+    await serverState.progressTracker.waitUntilIdle(15000);
+  }
   if (wasOpenedOrSynced) {
-    // Allow push-based servers a brief window to publish fresh diagnostics after didOpen/didChange
+    // Wait for push-based servers (gopls, pyright, rust-analyzer) to publish fresh diagnostics
     await serverState.diagnosticsCache.waitForIdle(fileUri, {
-      maxWaitTime: 1000,
+      maxWaitTime: 2500,
       idleTime: 150,
+      waitForFirst: true,
     });
   }
   const cachedDiagnostics = serverState.diagnosticsCache.get(fileUri);
@@ -652,16 +656,30 @@ export async function getDiagnostics(
     if (result && typeof result === 'object' && 'kind' in result) {
       const report = result as DocumentDiagnosticReport;
 
-      if (report.kind === 'full' && report.items) {
+      if (report.kind === 'full' && Array.isArray(report.items) && report.items.length > 0) {
         logger.debug(
           `[DEBUG getDiagnostics] Full report with ${report.items.length} diagnostics\n`
         );
+        return report.items;
+      }
+      // Prefer push diagnostics if any arrived while textDocument/diagnostic was in-flight
+      // (e.g. gopls returns `{ kind: "full", items: null }` while pushing via publishDiagnostics)
+      const pushedDuringPull = serverState.diagnosticsCache.get(fileUri);
+      if (pushedDuringPull !== undefined) {
+        return pushedDuringPull;
+      }
+      if (report.kind === 'full' && Array.isArray(report.items)) {
         return report.items;
       }
       if (report.kind === 'unchanged') {
         logger.debug('[DEBUG getDiagnostics] Unchanged report (no new diagnostics)\n');
         return [];
       }
+    }
+
+    const fallbackCached = serverState.diagnosticsCache.get(fileUri);
+    if (fallbackCached !== undefined) {
+      return fallbackCached;
     }
 
     logger.debug('[DEBUG getDiagnostics] Unexpected response format, returning empty array\n');

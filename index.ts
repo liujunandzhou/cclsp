@@ -23,10 +23,15 @@ if (args.length > 0) {
     const { main } = await import('./src/setup.js');
     await main();
     process.exit(0);
+  } else if (subcommand === 'diagnostics') {
+    const { runDiagnosticsCli } = await import('./src/cli-diagnostics.js');
+    const code = await runDiagnosticsCli(args.slice(1));
+    process.exit(code);
   } else {
     console.error(`Unknown subcommand: ${subcommand}`);
     console.error('Available subcommands:');
-    console.error('  setup    Configure cclsp for your project');
+    console.error('  setup        Configure cclsp for your project');
+    console.error('  diagnostics  Run one-shot LSP diagnostics (CLI or edit-hook mode)');
     console.error('');
     console.error('Run without arguments to start the MCP server.');
     process.exit(1);

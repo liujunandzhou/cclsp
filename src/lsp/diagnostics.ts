@@ -57,9 +57,15 @@ export class DiagnosticsCache {
       maxWaitTime?: number;
       idleTime?: number;
       checkInterval?: number;
+      waitForFirst?: boolean;
     } = {}
   ): Promise<void> {
-    const { maxWaitTime = 1000, idleTime = 100, checkInterval = 50 } = options;
+    const {
+      maxWaitTime = 1000,
+      idleTime = 100,
+      checkInterval = 50,
+      waitForFirst = false,
+    } = options;
 
     const startTime = Date.now();
     let lastVersion = this.versions.get(uri) ?? -1;
@@ -72,19 +78,30 @@ export class DiagnosticsCache {
     while (Date.now() - startTime < maxWaitTime) {
       await new Promise((resolve) => setTimeout(resolve, checkInterval));
 
+      const hasEntry = this.diagnostics.has(uri);
       const currentVersion = this.versions.get(uri) ?? -1;
-      const currentUpdateTime = this.lastUpdate.get(uri) ?? lastUpdateTime;
+      const currentUpdateTime = this.lastUpdate.get(uri);
+
+      if (waitForFirst && !hasEntry) {
+        continue;
+      }
+
+      if (currentUpdateTime !== undefined && currentUpdateTime !== lastUpdateTime) {
+        lastUpdateTime = currentUpdateTime;
+        lastVersion = currentVersion;
+        continue;
+      }
 
       if (currentVersion !== lastVersion) {
         logger.debug(
           `[DEBUG waitForDiagnosticsIdle] Version changed from ${lastVersion} to ${currentVersion}\n`
         );
         lastVersion = currentVersion;
-        lastUpdateTime = currentUpdateTime;
+        lastUpdateTime = currentUpdateTime ?? Date.now();
         continue;
       }
 
-      const timeSinceLastUpdate = Date.now() - currentUpdateTime;
+      const timeSinceLastUpdate = Date.now() - lastUpdateTime;
       if (timeSinceLastUpdate >= idleTime) {
         logger.debug(
           `[DEBUG waitForDiagnosticsIdle] Server appears idle after ${timeSinceLastUpdate}ms without updates\n`

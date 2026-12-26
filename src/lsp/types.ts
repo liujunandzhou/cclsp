@@ -84,6 +84,7 @@ export interface ServerState {
         maxWaitTime?: number;
         idleTime?: number;
         checkInterval?: number;
+        waitForFirst?: boolean;
       }
     ): Promise<void>;
   };

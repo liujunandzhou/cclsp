@@ -2,13 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  extractFilePathFromHookPayload,
+  formatDiagnosticsSummary,
+  parseDiagnosticsArgs,
+} from './cli-diagnostics.js';
 import type { LSPClient } from './lsp-client.js';
+import { RustAnalyzerAdapter } from './lsp/adapters/rust-analyzer.js';
 import { TypeScriptAdapter } from './lsp/adapters/typescript.js';
 import { DiagnosticsCache } from './lsp/diagnostics.js';
 import { DocumentManager } from './lsp/document-manager.js';
 import type { JsonRpcTransport } from './lsp/json-rpc.js';
 import { ProgressTracker } from './lsp/progress.js';
 import { detectProjectRoot } from './lsp/project-root.js';
+import { ServerManager } from './lsp/server-manager.js';
 import { navigationTools } from './tools/navigation.js';
 import { symbolTools } from './tools/symbols.js';
 import { createUnifiedLspTool } from './tools/unified.js';
@@ -218,6 +225,76 @@ describe('P0/P1 Claude LSP parity enhancements', () => {
 
       const badRes = await unified.handler({ operation: 'nonexistent_op' }, mockClient);
       expect(badRes.content[0]?.text).toContain('Unknown LSP operation');
+    });
+  });
+
+  describe('RustAnalyzerAdapter & Diagnostics CLI / Hook helpers', () => {
+    it('configures rust-analyzer defaults and extended 60s timeouts', () => {
+      const adapter = new RustAnalyzerAdapter();
+      expect(adapter.matches({ extensions: ['rs'], command: ['rust-analyzer'] })).toBe(true);
+      expect(adapter.matches({ extensions: ['go'], command: ['gopls'] })).toBe(false);
+      expect(adapter.getTimeout('textDocument/definition')).toBe(60000);
+      expect(adapter.getTimeout('textDocument/references')).toBe(60000);
+      expect(adapter.getTimeout('textDocument/hover')).toBeUndefined();
+
+      const customized = adapter.customizeInitializeParams({
+        processId: 1,
+        clientInfo: { name: 'cclsp', version: '0.7.0' },
+        capabilities: {},
+        rootUri: pathToUri(testDir),
+        workspaceFolders: [],
+      });
+      expect(customized.initializationOptions).toEqual({
+        checkOnSave: true,
+        cargo: { buildScripts: { enable: true } },
+      });
+    });
+
+    it('extracts file paths from Claude Code and Antigravity hook payloads', () => {
+      expect(
+        extractFilePathFromHookPayload(
+          JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: '/repo/a.go' } })
+        )
+      ).toBe('/repo/a.go');
+
+      expect(
+        extractFilePathFromHookPayload(
+          JSON.stringify({ tool_name: 'edit_file', tool_input: { Path: '/repo/b.ts' } })
+        )
+      ).toBe('/repo/b.ts');
+
+      expect(extractFilePathFromHookPayload('not json')).toBeNull();
+      expect(extractFilePathFromHookPayload('{}')).toBeNull();
+
+      expect(parseDiagnosticsArgs(['src/a.ts', '--json', '--hook', '--config', 'c.json'])).toEqual({
+        filePath: 'src/a.ts',
+        json: true,
+        hook: true,
+        configPath: 'c.json',
+      });
+
+      const formatted = formatDiagnosticsSummary('src/a.ts', [
+        {
+          severity: 1,
+          code: 'TS2322',
+          source: 'ts',
+          message: "Type 'string' is not assignable to type 'number'",
+          range: { start: { line: 4, character: 2 }, end: { line: 4, character: 5 } },
+        },
+      ]);
+      expect(formatted).toContain('[Error] [TS2322] (ts) src/a.ts:5:3');
+    });
+
+    it('reports actionable ENOENT error when LSP binary is missing', async () => {
+      const manager = new ServerManager();
+      await expect(
+        manager.getServer({
+          extensions: ['fake'],
+          command: ['definitely-nonexistent-lsp-binary-xyz-12345'],
+          rootDir: testDir,
+        })
+      ).rejects.toThrow('not found in PATH');
+      manager.dispose();
     });
   });
 });
