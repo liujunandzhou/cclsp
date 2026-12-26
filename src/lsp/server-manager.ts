@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { logger } from '../logger.js';
 import { pathToUri } from '../utils.js';
 import { VERSION } from '../version.js';
@@ -26,11 +27,104 @@ import type {
  * - Concurrency protection (prevents duplicate server starts)
  * - Process cleanup on dispose
  */
+export interface ServerManagerOptions {
+  /** Maximum concurrent LSP server instances kept alive (LRU evicted; 0 = unlimited). Default: 3 or CCLSP_MAX_SERVERS. */
+  maxServers?: number;
+  /** Idle timeout in ms before automatically stopping unused servers (0 = disabled). Default: 15m or CCLSP_IDLE_TIMEOUT_MS. */
+  idleTimeoutMs?: number;
+}
+
 export class ServerManager {
   private readonly servers: Map<string, ServerState> = new Map();
   private readonly serversStarting: Map<string, Promise<ServerState>> = new Map();
   private readonly crashTracker: Map<string, { count: number; lastCrashAt: number }> = new Map();
   private readonly crashRestartTimers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly maxServers: number;
+  private readonly idleTimeoutMs: number;
+
+  constructor(options: ServerManagerOptions = {}) {
+    const envMax = process.env.CCLSP_MAX_SERVERS;
+    const parsedMax = envMax !== undefined ? Number.parseInt(envMax, 10) : Number.NaN;
+    this.maxServers =
+      options.maxServers ?? (Number.isFinite(parsedMax) && parsedMax >= 0 ? parsedMax : 3);
+
+    const envIdle = process.env.CCLSP_IDLE_TIMEOUT_MS;
+    const parsedIdle = envIdle !== undefined ? Number.parseInt(envIdle, 10) : Number.NaN;
+    this.idleTimeoutMs =
+      options.idleTimeoutMs ??
+      (Number.isFinite(parsedIdle) && parsedIdle >= 0 ? parsedIdle : 15 * 60 * 1000);
+  }
+
+  private terminateServer(key: string, serverState: ServerState, reason: string): void {
+    logger.info(
+      `[ServerManager] Stopping LSP server (${reason}): ${serverState.config.command.join(' ')} (root: ${serverState.workspaceRoot || '.'})\n`
+    );
+    if (serverState.restartTimer) {
+      clearTimeout(serverState.restartTimer);
+      serverState.restartTimer = undefined;
+    }
+    const crashTimer = this.crashRestartTimers.get(key);
+    if (crashTimer) {
+      clearTimeout(crashTimer);
+      this.crashRestartTimers.delete(key);
+    }
+    serverState.progressTracker?.reset();
+    // Delete BEFORE killing so exit handler recognizes this as an intentional shutdown
+    this.servers.delete(key);
+    serverState.process.kill();
+  }
+
+  /**
+   * Remove servers whose workspace/worktree directory was deleted on disk,
+   * or that have exceeded `idleTimeoutMs`.
+   */
+  pruneStaleServers(activeKey?: string): string[] {
+    const removed: string[] = [];
+    const now = Date.now();
+
+    for (const [key, state] of [...this.servers.entries()]) {
+      if (state.workspaceRoot && !existsSync(state.workspaceRoot)) {
+        this.terminateServer(key, state, 'workspace/worktree removed');
+        removed.push(key);
+        continue;
+      }
+
+      if (
+        key !== activeKey &&
+        this.idleTimeoutMs > 0 &&
+        state.lastUsedAt !== undefined &&
+        now - state.lastUsedAt > this.idleTimeoutMs
+      ) {
+        this.terminateServer(key, state, `idle > ${this.idleTimeoutMs}ms`);
+        removed.push(key);
+      }
+    }
+
+    return removed;
+  }
+
+  /**
+   * Enforce `maxServers` using LRU eviction (least recently used server is stopped first).
+   */
+  private evictIfAtCapacity(incomingKey: string): void {
+    if (this.maxServers <= 0) return;
+    while (this.servers.size >= this.maxServers) {
+      let oldestKey: string | null = null;
+      let oldestTime = Number.POSITIVE_INFINITY;
+      for (const [key, state] of this.servers.entries()) {
+        if (key === incomingKey) continue;
+        const usedAt = state.lastUsedAt ?? state.startTime;
+        if (usedAt < oldestTime) {
+          oldestTime = usedAt;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) break;
+      const victim = this.servers.get(oldestKey);
+      if (!victim) break;
+      this.terminateServer(oldestKey, victim, `LRU eviction (maxServers=${this.maxServers})`);
+    }
+  }
 
   /**
    * Get or start a server for the given config.
@@ -39,6 +133,9 @@ export class ServerManager {
   async getServer(serverConfig: LSPServerConfig): Promise<ServerState> {
     const key = JSON.stringify(serverConfig);
 
+    // Clean up deleted worktrees or idle servers first
+    this.pruneStaleServers(key);
+
     // Check if server already exists
     if (this.servers.has(key)) {
       logger.debug('[DEBUG getServer] Using existing server instance\n');
@@ -46,6 +143,7 @@ export class ServerManager {
       if (!server) {
         throw new Error('Server exists in map but is undefined');
       }
+      server.lastUsedAt = Date.now();
       return server;
     }
 
@@ -56,8 +154,13 @@ export class ServerManager {
       if (!startPromise) {
         throw new Error('Server start promise exists in map but is undefined');
       }
-      return await startPromise;
+      const started = await startPromise;
+      started.lastUsedAt = Date.now();
+      return started;
     }
+
+    // Enforce LRU capacity before spawning a new LSP process
+    this.evictIfAtCapacity(key);
 
     // Start new server with concurrency protection
     logger.debug('[DEBUG getServer] Starting new server instance\n');
@@ -66,6 +169,7 @@ export class ServerManager {
 
     try {
       const serverState = await startPromise;
+      serverState.lastUsedAt = Date.now();
       this.servers.set(key, serverState);
       this.serversStarting.delete(key);
       logger.debug('[DEBUG getServer] Server started and cached\n');
@@ -139,6 +243,8 @@ export class ServerManager {
     const progressTracker = new ProgressTracker();
     const documentManager = new DocumentManager(transport, {
       extensionToLanguage: serverConfig.extensionToLanguage,
+      workspaceRoot,
+      extensions: serverConfig.extensions,
       onFileChanged: (uri) => diagnosticsCache.invalidate(uri),
       onAnyFileChanged: () => diagnosticsCache.invalidateAll(),
     });
@@ -150,6 +256,8 @@ export class ServerManager {
       initialized: false,
       initializationPromise,
       startTime: Date.now(),
+      lastUsedAt: Date.now(),
+      workspaceRoot,
       config: serverConfig,
       restartTimer: undefined,
       diagnosticsCache,

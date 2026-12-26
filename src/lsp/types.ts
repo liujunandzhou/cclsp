@@ -70,6 +70,8 @@ export interface ServerState {
   initialized: boolean;
   initializationPromise: Promise<void>;
   startTime: number;
+  lastUsedAt?: number;
+  workspaceRoot?: string;
   config: LSPServerConfig;
   restartTimer?: NodeJS.Timeout;
   initializationResolve?: () => void;

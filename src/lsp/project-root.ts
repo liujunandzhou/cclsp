@@ -126,3 +126,36 @@ export function detectProjectRoot(filePath: string, customMarkers?: string[]): s
   }
   return resolved;
 }
+
+/**
+ * Check whether `dir` itself is a project root for any of the given extensions
+ * (has a language-specific marker file or `.git` file/directory directly inside `dir`).
+ * Used to avoid preloading a useless root LSP in multi-repo parent directories (e.g. `aidoc/`).
+ */
+export function hasProjectRootMarker(
+  dir: string,
+  extensions: string[],
+  customMarkers?: string[]
+): boolean {
+  const absDir = resolve(dir);
+  if (!existsSync(absDir)) return false;
+  if (existsSync(resolve(absDir, '.git'))) return true;
+
+  const markers = new Set<string>(customMarkers ?? []);
+  if (markers.size === 0) {
+    for (const rawExt of extensions) {
+      const ext = rawExt.replace(/^\./, '').toLowerCase();
+      for (const m of EXTENSION_ROOT_MARKERS[ext] ?? []) {
+        markers.add(m);
+      }
+    }
+  }
+
+  for (const marker of markers) {
+    if (directoryHasMarker(absDir, marker)) {
+      return true;
+    }
+  }
+
+  return false;
+}

@@ -3,7 +3,7 @@ import { join, normalize, relative } from 'node:path';
 import { loadGitignore, scanDirectoryForExtensions } from './file-scanner.js';
 import { logger } from './logger.js';
 import { loadConfig } from './lsp/config.js';
-import { detectProjectRoot } from './lsp/project-root.js';
+import { detectProjectRoot, hasProjectRootMarker } from './lsp/project-root.js';
 import {
   getValidSymbolKinds,
   findDefinition as opsFindDefinition,
@@ -365,7 +365,23 @@ export class LSPClient {
 
     // Scan each server's rootDir for its configured extensions
     for (const serverConfig of this.config.servers) {
-      const serverDir = serverConfig.rootDir || process.cwd();
+      const configuredRoot = serverConfig.rootDir ?? serverConfig.workspaceFolder;
+      const serverDir = configuredRoot || process.cwd();
+
+      // In multi-repo parent directories (e.g. `aidoc/` or `github.com/`) where `cwd`
+      // itself is not a project root, skip preloading a useless root LSP; servers will
+      // start lazily per sub-repo / git worktree via detectProjectRoot().
+      if (
+        (!configuredRoot || configuredRoot === '.') &&
+        !hasProjectRootMarker(serverDir, serverConfig.extensions, serverConfig.rootMarkers)
+      ) {
+        if (debug) {
+          logger.info(
+            `Skipping preload for (${serverConfig.extensions.join(', ')}) in multi-repo directory ${serverDir}; will start lazily per project root\n`
+          );
+        }
+        continue;
+      }
 
       if (debug) {
         logger.info(

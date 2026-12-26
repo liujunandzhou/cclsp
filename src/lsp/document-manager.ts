@@ -1,10 +1,15 @@
-import { readFileSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { logger } from '../logger.js';
 import { pathToUri } from '../utils.js';
 import type { JsonRpcTransport } from './json-rpc.js';
 
 export interface DocumentManagerOptions {
   extensionToLanguage?: Record<string, string>;
+  workspaceRoot?: string;
+  extensions?: string[];
+  gitSyncThrottleMs?: number;
   onFileChanged?: (uri: string) => void;
   onAnyFileChanged?: (changedUris: string[]) => void;
 }
@@ -16,6 +21,8 @@ export interface DocumentManagerOptions {
  * - Opening files (textDocument/didOpen) with version tracking
  * - Automatic single-file and cross-file disk-change detection & syncing
  *   (textDocument/didChange + didSave + didClose + workspace/didChangeWatchedFiles)
+ * - Throttled git-status dirty/untracked file scanning for unopened & newly created files
+ *   (works for standard repos and git worktrees with zero inotify overhead)
  * - Language ID mapping from file extensions (with custom overrides)
  * - Tracking which files are open and their current versions
  */
@@ -24,6 +31,9 @@ export class DocumentManager {
   private readonly fileVersions = new Map<string, number>();
   private readonly fileContents = new Map<string, string>();
   private readonly fileStats = new Map<string, { mtimeMs: number; size: number }>();
+  private readonly gitSnapshot = new Map<string, { mtimeMs: number; size: number }>();
+  private gitSnapshotInitialized = false;
+  private lastGitSyncAt = 0;
 
   constructor(
     private readonly transport: JsonRpcTransport,
@@ -39,9 +49,120 @@ export class DocumentManager {
     }
   }
 
+  private matchesConfiguredExtensions(filePath: string): boolean {
+    const exts = this.options.extensions;
+    if (!exts || exts.length === 0) return true;
+    const ext = filePath.split('.').pop()?.toLowerCase();
+    return Boolean(ext && exts.includes(ext));
+  }
+
   /**
-   * Scan all currently open files on disk and sync any modified or deleted ones.
-   * Uses fast statSync checks so unchanged files cost near-zero overhead.
+   * Throttled git-status scan for unopened modified / newly created / deleted files
+   * inside `workspaceRoot`. Works natively on both full git repos (`.git` dir) and
+   * git worktrees (`.git` file) without consuming any Linux inotify instances.
+   */
+  syncWorkspaceGitChanges(force = false): Array<{ uri: string; type: number }> {
+    const workspaceRoot = this.options.workspaceRoot;
+    if (!workspaceRoot || process.env.CCLSP_GIT_SYNC === '0') return [];
+
+    const throttleMs = this.options.gitSyncThrottleMs ?? 1500;
+    if (throttleMs <= 0 && !force) return [];
+
+    const now = Date.now();
+    if (!force && this.gitSnapshotInitialized && now - this.lastGitSyncAt < throttleMs) {
+      return [];
+    }
+
+    if (!existsSync(resolve(workspaceRoot, '.git'))) {
+      return [];
+    }
+
+    this.lastGitSyncAt = now;
+
+    let raw: string;
+    try {
+      raw = execFileSync(
+        'git',
+        ['-C', workspaceRoot, 'status', '--porcelain', '--untracked-files=normal', '-z'],
+        { encoding: 'utf-8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+    } catch {
+      return [];
+    }
+
+    const currentDirty = new Map<string, { status: string; stat: { mtimeMs: number; size: number } | null }>();
+    const entries = raw.split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || entry.length < 4) continue;
+      const status = entry.slice(0, 2);
+      const relPath = entry.slice(3);
+      // Rename/copy entries in `-z` format have a second NUL-terminated original path
+      if (status[0] === 'R' || status[0] === 'C') {
+        i++;
+      }
+      if (!relPath || relPath.endsWith('/')) continue;
+      const absPath = resolve(workspaceRoot, relPath);
+      if (!this.matchesConfiguredExtensions(absPath)) continue;
+      currentDirty.set(absPath, { status, stat: this.readFileStat(absPath) });
+    }
+
+    // First scan establishes baseline of pre-existing dirty files without emitting spurious events
+    if (!this.gitSnapshotInitialized) {
+      this.gitSnapshotInitialized = true;
+      for (const [absPath, info] of currentDirty) {
+        if (info.stat) {
+          this.gitSnapshot.set(absPath, info.stat);
+        }
+      }
+      return [];
+    }
+
+    const events: Array<{ uri: string; type: number }> = [];
+
+    // Detect newly created or modified unopened files
+    for (const [absPath, info] of currentDirty) {
+      if (this.openFiles.has(absPath)) {
+        // Already tracked directly by openFiles sync; keep snapshot fresh
+        if (info.stat) this.gitSnapshot.set(absPath, info.stat);
+        else this.gitSnapshot.delete(absPath);
+        continue;
+      }
+
+      const prev = this.gitSnapshot.get(absPath);
+      if (!info.stat) {
+        if (prev) {
+          this.gitSnapshot.delete(absPath);
+          events.push({ uri: pathToUri(absPath), type: 3 }); // Deleted
+        }
+        continue;
+      }
+
+      if (!prev) {
+        this.gitSnapshot.set(absPath, info.stat);
+        const isUntracked = info.status === '??' || info.status.includes('A');
+        events.push({ uri: pathToUri(absPath), type: isUntracked ? 1 : 2 }); // Created or Changed
+      } else if (prev.mtimeMs !== info.stat.mtimeMs || prev.size !== info.stat.size) {
+        this.gitSnapshot.set(absPath, info.stat);
+        events.push({ uri: pathToUri(absPath), type: 2 }); // Changed
+      }
+    }
+
+    // Detect files that disappeared from dirty list (e.g. deleted or reverted on disk)
+    for (const prevPath of [...this.gitSnapshot.keys()]) {
+      if (currentDirty.has(prevPath)) continue;
+      this.gitSnapshot.delete(prevPath);
+      if (this.openFiles.has(prevPath)) continue;
+      const existsNow = existsSync(prevPath);
+      events.push({ uri: pathToUri(prevPath), type: existsNow ? 2 : 3 });
+    }
+
+    return events;
+  }
+
+  /**
+   * Scan all currently open files on disk (and throttled git workspace changes for
+   * unopened/newly created files) and sync any modified or deleted ones.
    * Returns list of URIs that changed or were deleted.
    */
   syncAllOpenFiles(): string[] {
@@ -101,6 +222,14 @@ export class DocumentManager {
       } catch (error) {
         logger.debug(`[DEBUG syncAllOpenFiles] Failed checking ${openPath}: ${error}\n`);
       }
+    }
+
+    // Also include unopened / newly created / deleted workspace files from git status
+    const gitEvents = this.syncWorkspaceGitChanges();
+    for (const ev of gitEvents) {
+      watchedEvents.push(ev);
+      changedUris.push(ev.uri);
+      this.options.onFileChanged?.(ev.uri);
     }
 
     if (watchedEvents.length > 0) {

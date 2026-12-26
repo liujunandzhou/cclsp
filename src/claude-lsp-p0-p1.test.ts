@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,8 +15,9 @@ import { DiagnosticsCache } from './lsp/diagnostics.js';
 import { DocumentManager } from './lsp/document-manager.js';
 import type { JsonRpcTransport } from './lsp/json-rpc.js';
 import { ProgressTracker } from './lsp/progress.js';
-import { detectProjectRoot } from './lsp/project-root.js';
+import { detectProjectRoot, hasProjectRootMarker } from './lsp/project-root.js';
 import { ServerManager } from './lsp/server-manager.js';
+import type { ServerState } from './lsp/types.js';
 import { navigationTools } from './tools/navigation.js';
 import { symbolTools } from './tools/symbols.js';
 import { createUnifiedLspTool } from './tools/unified.js';
@@ -294,6 +296,117 @@ describe('P0/P1 Claude LSP parity enhancements', () => {
           rootDir: testDir,
         })
       ).rejects.toThrow('not found in PATH');
+      manager.dispose();
+    });
+  });
+
+  describe('Multi-repo parent & worktree lifecycle (aidoc optimizations)', () => {
+    it('distinguishes multi-repo parent dir from sub-repo / git worktree via hasProjectRootMarker', async () => {
+      const parent = join(testDir, 'aidoc');
+      const subRepo = join(parent, 'admin_server');
+      const worktree = join(parent, 'mino_server_wt');
+      mkdirSync(subRepo, { recursive: true });
+      mkdirSync(worktree, { recursive: true });
+      await writeFile(join(subRepo, 'go.mod'), 'module admin\n');
+      await writeFile(join(worktree, '.git'), 'gitdir: ../mino_server/.git/worktrees/mino_server_wt\n');
+
+      expect(hasProjectRootMarker(parent, ['go'])).toBe(false);
+      expect(hasProjectRootMarker(subRepo, ['go'])).toBe(true);
+      expect(hasProjectRootMarker(worktree, ['go'])).toBe(true);
+    });
+
+    it('detects newly created, modified unopened, and deleted files via throttled git status', async () => {
+      const repo = join(testDir, 'git-sync-repo');
+      mkdirSync(repo, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+
+      const mainGo = join(repo, 'main.go');
+      const typesGo = join(repo, 'types.go');
+      await writeFile(mainGo, 'package main\n');
+      await writeFile(typesGo, 'package main\ntype A int\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      const transport = {
+        sendRequest: jest.fn(),
+        sendMessage: jest.fn(),
+        sendNotification: jest.fn(),
+        rejectAllPending: jest.fn(),
+      } as unknown as JsonRpcTransport & { sendNotification: ReturnType<typeof jest.fn> };
+
+      const mgr = new DocumentManager(transport, {
+        workspaceRoot: repo,
+        extensions: ['go'],
+        gitSyncThrottleMs: 1000,
+      });
+
+      // Open only main.go (types.go stays unopened) -> baseline git scan emits nothing
+      await mgr.ensureOpen(mainGo);
+      expect(transport.sendNotification).toHaveBeenCalledTimes(1); // didOpen only
+
+      // Create brand new untracked helper.go AND modify unopened types.go
+      const helperGo = join(repo, 'helper.go');
+      await writeFile(helperGo, 'package main\nfunc Helper() {}\n');
+      await writeFile(typesGo, 'package main\ntype A string\n');
+
+      // Force git sync -> emits Created(1) for helper.go and Changed(2) for types.go
+      const events1 = mgr.syncWorkspaceGitChanges(true);
+      expect(events1).toContainEqual({ uri: pathToUri(helperGo), type: 1 });
+      expect(events1).toContainEqual({ uri: pathToUri(typesGo), type: 2 });
+
+      // Within throttle window, non-forced scan returns [] immediately
+      expect(mgr.syncWorkspaceGitChanges(false)).toEqual([]);
+
+      // Delete helper.go -> emits Deleted(3)
+      unlinkSync(helperGo);
+      const events2 = mgr.syncWorkspaceGitChanges(true);
+      expect(events2).toContainEqual({ uri: pathToUri(helperGo), type: 3 });
+    });
+
+    it('prunes deleted worktrees and idle servers in ServerManager', () => {
+      const wtDir = join(testDir, 'temp-worktree');
+      const liveDir = join(testDir, 'live-repo');
+      mkdirSync(wtDir, { recursive: true });
+      mkdirSync(liveDir, { recursive: true });
+
+      const manager = new ServerManager({ maxServers: 2, idleTimeoutMs: 5000 });
+      const killWt = jest.fn();
+      const killIdle = jest.fn();
+      const killActive = jest.fn();
+
+      const makeState = (root: string, lastUsedAt: number, killFn: ReturnType<typeof jest.fn>): ServerState =>
+        ({
+          process: { kill: killFn },
+          transport: {},
+          documentManager: {},
+          initialized: true,
+          initializationPromise: Promise.resolve(),
+          startTime: lastUsedAt,
+          lastUsedAt,
+          workspaceRoot: root,
+          config: { extensions: ['go'], command: ['gopls'], rootDir: root },
+          diagnosticsCache: {},
+        }) as unknown as ServerState;
+
+      const map = manager.getRunningServers();
+      map.set('wt', makeState(wtDir, Date.now(), killWt));
+      map.set('idle', makeState(liveDir, Date.now() - 10_000, killIdle));
+      map.set('active', makeState(liveDir, Date.now(), killActive));
+
+      // Remove worktree dir from disk
+      rmSync(wtDir, { recursive: true, force: true });
+
+      const removed = manager.pruneStaleServers('active');
+      expect(removed).toContain('wt');
+      expect(removed).toContain('idle');
+      expect(removed).not.toContain('active');
+      expect(killWt).toHaveBeenCalledTimes(1);
+      expect(killIdle).toHaveBeenCalledTimes(1);
+      expect(killActive).not.toHaveBeenCalled();
+      expect(map.size).toBe(1);
+
       manager.dispose();
     });
   });
