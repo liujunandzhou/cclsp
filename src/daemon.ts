@@ -278,6 +278,7 @@ export function createDaemonHttpServer(
 }
 
 export async function runDaemonCli(argv: string[]): Promise<void> {
+  process.env.CCLSP_DAEMON_MODE = '1';
   const opts = parseDaemonArgs(argv);
   const host = opts.host || process.env.CCLSP_DAEMON_HOST || DEFAULT_DAEMON_HOST;
   const envPort = process.env.CCLSP_DAEMON_PORT

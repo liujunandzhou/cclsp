@@ -23,7 +23,8 @@ export function createUnifiedLspTool(tools: ToolDefinition[]): ToolDefinition {
         },
         file_path: {
           type: 'string',
-          description: 'Path to the source file (required for file-scoped operations)',
+          description:
+            'Absolute path to the source file (required for file-scoped operations; also recommended for find_workspace_symbols to scope to a specific repo/worktree)',
         },
         symbol_name: {
           type: 'string',

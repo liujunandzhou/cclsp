@@ -21,6 +21,7 @@ import { detectProjectRoot, hasProjectRootMarker } from './lsp/project-root.js';
 import { ServerManager } from './lsp/server-manager.js';
 import type { ServerState } from './lsp/types.js';
 import { navigationTools } from './tools/navigation.js';
+import { resolvePath } from './tools/helpers.js';
 import { symbolTools } from './tools/symbols.js';
 import { createUnifiedLspTool } from './tools/unified.js';
 import { pathToUri } from './utils.js';
@@ -229,6 +230,19 @@ describe('P0/P1 Claude LSP parity enhancements', () => {
 
       const badRes = await unified.handler({ operation: 'nonexistent_op' }, mockClient);
       expect(badRes.content[0]?.text).toContain('Unknown LSP operation');
+
+      // In daemon mode, a missing relative path should return an actionable absolute-path error
+      const prevDaemon = process.env.CCLSP_DAEMON_MODE;
+      process.env.CCLSP_DAEMON_MODE = '1';
+      try {
+        expect(() => resolvePath('relative/missing/file.go')).toThrow(
+          'Please pass an absolute file_path instead'
+        );
+        expect(resolvePath('/abs/path/file.go')).toBe('/abs/path/file.go');
+      } finally {
+        if (prevDaemon !== undefined) process.env.CCLSP_DAEMON_MODE = prevDaemon;
+        else delete process.env.CCLSP_DAEMON_MODE;
+      }
     });
   });
 
