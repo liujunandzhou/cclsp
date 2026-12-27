@@ -90,10 +90,24 @@ export function createDaemonHttpServer(
   tools: ToolDefinition[]
 ): { httpServer: HttpServer; closeAllSessions: () => Promise<void> } {
   const startedAt = Date.now();
+  const SESSION_IDLE_MS = 30 * 60 * 1000;
   const sessions = new Map<
     string,
-    { server: Server; transport: StreamableHTTPServerTransport }
+    { server: Server; transport: StreamableHTTPServerTransport; lastUsedAt: number }
   >();
+
+  const pruneIdleSessions = () => {
+    const now = Date.now();
+    for (const [id, entry] of [...sessions.entries()]) {
+      if (now - entry.lastUsedAt > SESSION_IDLE_MS) {
+        sessions.delete(id);
+        entry.transport.close().catch(() => {});
+        entry.server.close().catch(() => {});
+      }
+    }
+  };
+  const sessionPruneTimer = setInterval(pruneIdleSessions, 5 * 60 * 1000);
+  sessionPruneTimer.unref();
 
   const httpServer = createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -167,6 +181,7 @@ export function createDaemonHttpServer(
           if (sessionId && sessions.has(sessionId)) {
             const existing = sessions.get(sessionId);
             if (existing) {
+              existing.lastUsedAt = Date.now();
               await existing.transport.handleRequest(req, res, body);
               return;
             }
@@ -187,7 +202,7 @@ export function createDaemonHttpServer(
               sessionIdGenerator: () => randomUUID(),
               enableJsonResponse: true,
               onsessioninitialized: (newSessionId) => {
-                sessions.set(newSessionId, { server, transport });
+                sessions.set(newSessionId, { server, transport, lastUsedAt: Date.now() });
                 logger.info(`[daemon] MCP session initialized: ${newSessionId}\n`);
               },
             });
@@ -251,6 +266,7 @@ export function createDaemonHttpServer(
   });
 
   const closeAllSessions = async () => {
+    clearInterval(sessionPruneTimer);
     for (const { server, transport } of sessions.values()) {
       await transport.close().catch(() => {});
       await server.close().catch(() => {});
